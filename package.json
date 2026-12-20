@@ -14,7 +14,6 @@
   "bugs": {
     "url": "https://github.com/bilawalsidhu/gods-eye-view/issues"
   },
-  "main": "electron/main.mjs",
   "engines": {
     "node": ">=24.14.0 <25 || >=26 <27"
   },
@@ -40,9 +39,7 @@
     "preview": "vite preview",
     "test": "node scripts/run-unit-tests.mjs",
     "test:track": "node scripts/track-regression.mjs",
-    "qa:map-source-tray": "node scripts/qa-map-source-tray.mjs",
-    "desktop": "electron .",
-    "dist:win": "electron-builder --win nsis --publish never"
+    "qa:map-source-tray": "node scripts/qa-map-source-tray.mjs"
   },
   "dependencies": {
     "@mapbox/vector-tile": "^3.0.0",
@@ -50,64 +47,13 @@
     "egm96-universal": "^1.1.1",
     "mgrs": "^2.1.0",
     "pbf": "^5.1.2",
-    "satellite.js": "^6.0.2",
+    "satellite.js": "^6.0.2"
+  },
+  "devDependencies": {
+    "puppeteer": "^24.37.5",
+    "sharp": "^0.34.5",
     "vite": "^6.0.0",
     "vite-plugin-cesium": "^1.2.23",
     "ws": "^8.21.0"
-  },
-  "devDependencies": {
-    "electron": "^45.8.2",
-    "electron-builder": "^26.18.0",
-    "puppeteer": "^24.37.5",
-    "sharp": "^0.34.5"
-  },
-  "build": {
-    "appId": "com.godseyeview.desktop",
-    "productName": "God's Eye View",
-    "copyright": "Copyright (c) Bilawal Sidhu. MIT License.",
-    "directories": {
-      "output": "release",
-      "buildResources": "build"
-    },
-    "asar": false,
-    "files": [
-      "package.json",
-      "index.html",
-      "style.css",
-      "vite.config.js",
-      "src/**/*",
-      "public/**/*",
-      "config/**/*",
-      "electron/**/*",
-      "LICENSE",
-      "!src/**/*.test.mjs",
-      "!src/**/*.test.js",
-      "!**/*.map"
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "build/icon.png",
-      "artifactName": "GodsEyeView-Setup-${version}.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowElevation": true,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": "always",
-      "createStartMenuShortcut": true,
-      "shortcutName": "God's Eye View",
-      "runAfterFinish": true,
-      "deleteAppDataOnUninstall": false,
-      "artifactName": "GodsEyeView-Setup-${version}.${ext}"
-    },
-    "afterPack": "build/after-pack.cjs"
   }
 }

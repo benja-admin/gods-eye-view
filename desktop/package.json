@@ -1,0 +1,12 @@
+{
+  "name": "gods-eye-view-desktop",
+  "private": true,
+  "description": "Pinned versions of the Windows desktop shell's own dependencies. desktop/prepare.mjs adds these to the upstream app's package.json at build time.",
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  }
+}

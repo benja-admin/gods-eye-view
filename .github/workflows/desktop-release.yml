@@ -1,0 +1,234 @@
+name: Desktop release
+
+# Keeps the Windows app up to date with the original project.
+#
+# Once a day this checks bilawalsidhu/gods-eye-view (the upstream repo) for new
+# commits. If upstream or this repo's desktop/ folder changed since the last
+# release, it checks out the latest upstream code, adds the desktop shell from
+# desktop/, builds the NSIS installer on Windows, smoke-tests the packaged app,
+# and publishes a GitHub Release. Installed apps find that release through
+# electron-updater and update themselves.
+#
+#  - Run manually (Actions > Desktop release > Run workflow) to release now;
+#    tick "force" to rebuild even if nothing changed.
+#  - Pull requests that touch desktop/ build and smoke-test without releasing.
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build and release even if nothing changed
+        type: boolean
+        default: false
+      upstream_ref:
+        description: Upstream branch, tag or full commit SHA to build
+        type: string
+        default: main
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/desktop-release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UPSTREAM_REPO: bilawalsidhu/gods-eye-view
+  PUPPETEER_SKIP_DOWNLOAD: 'true'
+
+jobs:
+  check:
+    name: Check for changes
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      build: ${{ steps.decide.outputs.build }}
+      upstream_sha: ${{ steps.decide.outputs.upstream_sha }}
+      version: ${{ steps.decide.outputs.version }}
+      desktop_sha: ${{ steps.decide.outputs.desktop_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Resolve the upstream commit to build.
+          if [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            UP_SHA="$UPSTREAM_REF"
+          else
+            UP_SHA=$(git ls-remote "https://github.com/$UPSTREAM_REPO.git" \
+              "refs/heads/$UPSTREAM_REF" "refs/tags/$UPSTREAM_REF^{}" "refs/tags/$UPSTREAM_REF" | head -1 | cut -f1)
+          fi
+          if [ -z "$UP_SHA" ]; then
+            echo "::error::Upstream ref $UPSTREAM_REF not found in $UPSTREAM_REPO"
+            exit 1
+          fi
+          UP_VERSION=$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/$UP_SHA/package.json" | jq -r .version)
+
+          # Last commit that changed the desktop shell or this workflow.
+          DESKTOP_SHA=$(git log -1 --format=%H -- desktop .github/workflows/desktop-release.yml)
+
+          # What the latest release was built from (markers in its notes).
+          LATEST_TAG=""; LAST_UP=""; LAST_DESKTOP=""
+          if LATEST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null); then
+            LATEST_TAG=$(jq -r .tag_name <<<"$LATEST")
+            BODY=$(jq -r '.body // ""' <<<"$LATEST")
+            LAST_UP=$(grep -oP 'upstream-commit: \K[0-9a-f]{40}' <<<"$BODY" || true)
+            LAST_DESKTOP=$(grep -oP 'desktop-commit: \K[0-9a-f]{40}' <<<"$BODY" || true)
+          fi
+
+          VERSION=$(node desktop/next-version.mjs "$UP_VERSION" "$LATEST_TAG")
+          BUILD=true
+          RELEASE=false
+          if [ "$EVENT" = "pull_request" ]; then
+            RELEASE=false
+          elif [ "$FORCE" = "true" ] || [ "$UP_SHA" != "$LAST_UP" ] || [ "$DESKTOP_SHA" != "$LAST_DESKTOP" ]; then
+            RELEASE=true
+          else
+            BUILD=false
+          fi
+
+          {
+            echo "upstream_sha=$UP_SHA"
+            echo "version=$VERSION"
+            echo "desktop_sha=$DESKTOP_SHA"
+            echo "build=$BUILD"
+            echo "release=$RELEASE"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Desktop release check"
+            echo "- Upstream $UPSTREAM_REPO@$UPSTREAM_REF: \`$UP_SHA\` (package version $UP_VERSION)"
+            echo "- Latest release: ${LATEST_TAG:-none} (upstream \`${LAST_UP:-?}\`, desktop \`${LAST_DESKTOP:-?}\`)"
+            echo "- Desktop shell commit: \`$DESKTOP_SHA\`"
+            echo "- Build: $BUILD, release: $RELEASE, version: $VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build and smoke-test Windows installer
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # No code-signing certificate: build an unsigned installer.
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Check out desktop shell
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Check out upstream app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.check.outputs.upstream_sha }}
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Add desktop shell to the app
+        shell: bash
+        run: node fork/desktop/prepare.mjs app --version "${{ needs.check.outputs.version }}" --repo "$GITHUB_REPOSITORY"
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm install --no-audit --no-fund
+
+      - name: Build installer
+        working-directory: app
+        run: npx electron-builder --win nsis --publish never
+
+      - name: Smoke-test the packaged app
+        working-directory: app
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem release/win-unpacked -Filter *.exe | Where-Object { $_.Name -notlike 'Uninstall*' } | Select-Object -First 1
+          $log = Join-Path $env:RUNNER_TEMP 'smoke.log'
+          $env:GEV_SMOKE_LOG = $log
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-test' -PassThru -Wait
+          if (Test-Path $log) { Get-Content $log }
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+
+      - name: List build output
+        shell: bash
+        run: ls -la app/release
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            app/release/*.exe
+            app/release/*.exe.blockmap
+            app/release/latest.yml
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: dist
+
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_SHA: ${{ needs.check.outputs.upstream_sha }}
+          DESKTOP_SHA: ${{ needs.check.outputs.desktop_sha }}
+          VERSION: ${{ needs.check.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUBJECT=$(gh api "repos/$UPSTREAM_REPO/commits/$UP_SHA" --jq '.commit.message | split("\n")[0]' 2>/dev/null || true)
+          {
+            echo "God's Eye View for Windows, version $VERSION."
+            echo
+            echo "New here? Download **GodsEyeView-Setup-$VERSION.exe** below and run it."
+            echo "Already installed? The app updates itself and asks you to restart."
+            echo
+            echo "Built from [$UPSTREAM_REPO@${UP_SHA:0:7}](https://github.com/$UPSTREAM_REPO/commit/$UP_SHA)${SUBJECT:+: $SUBJECT}"
+            echo
+            echo "<!-- upstream-commit: $UP_SHA -->"
+            echo "<!-- desktop-commit: $DESKTOP_SHA -->"
+          } > notes.md
+          cat notes.md
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.check.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: God's Eye View ${{ needs.check.outputs.version }}
+          body_path: notes.md
+          files: |
+            dist/*.exe
+            dist/*.exe.blockmap
+            dist/latest.yml
+          fail_on_unmatched_files: true
+          make_latest: 'true'
