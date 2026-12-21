@@ -75,9 +75,9 @@ function Get-Texts($hwnd) {
 function Find-Button($hwnd, $pattern) {
   foreach ($e in (Get-Elements $hwnd)) {
     try {
-      $type = $e.Current.ControlType
-      if ($type -ne [System.Windows.Automation.ControlType]::Button -and $type -ne [System.Windows.Automation.ControlType]::CheckBox) { continue }
-      if ($e.Current.IsOffscreen) { continue }
+      # Not filtered on IsOffscreen: on a CI runner every control reports it.
+      $type = $e.Current.ControlType.ProgrammaticName
+      if ($type -ne 'ControlType.Button' -and $type -ne 'ControlType.CheckBox') { continue }
       if (($e.Current.Name -replace '&', '') -match $pattern) { return $e }
     } catch { }
   }
@@ -144,7 +144,10 @@ function Show-Page($title, $texts) {
 
 function Click($hwnd, $pattern) {
   $b = Find-Button $hwnd $pattern
-  if (-not $b) { throw "No button matching '$pattern'. The window shows:`n$((Get-Texts $hwnd) -join "`n")" }
+  if (-not $b) {
+    $seen = (Get-Elements $hwnd | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)'" }) -join "`n"
+    throw "No button matching '$pattern'. The window has:`n$seen"
+  }
   $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
