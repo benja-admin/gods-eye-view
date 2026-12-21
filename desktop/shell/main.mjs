@@ -1,25 +1,27 @@
 // God's Eye View — Windows desktop shell.
 //
 // desktop/prepare.mjs copies this folder into a checkout of the upstream app as
-// desktop-shell/. It runs the app's own Vite dev server in-process (the
-// live-data proxies and the in-app key setup only exist on the dev server) on
-// a free localhost port and shows it in a BrowserWindow.
+// desktop-shell/. It runs the app's own Vite dev server (the live-data proxies
+// and the in-app key setup only exist on the dev server) in a child process
+// (server-child.mjs) and shows the app in a BrowserWindow.
 //
-// Startup: a small splash window appears first and reports progress while the
-// server starts and the page loads; the main window is shown once the page is
-// ready. The page itself comes from a pre-built bundle (bundle.mjs) so it loads
-// in a few requests; without a bundle the page is served unbundled, which
+// Startup: a small splash window appears first and reports progress; the main
+// window is shown once the page has loaded. The page comes from a pre-built
+// bundle (bundle.mjs), served by a small server in this process (front.mjs),
+// so it loads in a few requests and does not wait for the app's server.
+// Without a bundle the page is served unbundled by the app's server, which
 // works the same but takes much longer to load.
 //
 // API keys: the app's own key panel writes <install dir>\.env. An update
 // replaces the install folder, so that file is mirrored to
 // %APPDATA%\God's Eye View\.env and restored from there on launch.
-import { app, BrowserWindow, Menu, dialog, session, shell } from 'electron';
+import { app, BrowserWindow, Menu, dialog, session, shell, utilityProcess } from 'electron';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundlePlugin, findBundle, ENV_SCRIPT_PATH } from './bundle.mjs';
+import { findBundle, ENV_SCRIPT_PATH } from './bundle.mjs';
+import { createFrontServer } from './front.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -38,6 +40,7 @@ const APP_ENV = path.join(APP_DIR, '.env');
 const VITE_CACHE_DIR = path.join(DATA_DIR, 'vite-cache');
 const STARTUP_LOG = path.join(DATA_DIR, 'startup.log');
 const STARTUP_STATS = path.join(DATA_DIR, 'startup-stats.json');
+const PAGE_CONFIG = path.join(DATA_DIR, 'page-config.json');
 const PROJECT_URL = 'https://github.com/benja-admin/gods-eye-view';
 
 // ------------------------------------------------------------- smoke test log
@@ -102,90 +105,201 @@ function watchEnv() {
   fs.watchFile(APP_ENV, { interval: 2000 }, backupEnv);
 }
 
-// ------------------------------------------------------------- Vite server
+// ------------------------------------------------------------------ servers
 
-let viteServer = null;
+// Two servers, see front.mjs and server-child.mjs: the front server in this
+// process answers the window (the page from the bundle, everything else passed
+// on), and the app's own Vite dev server runs in a child process.
+
+let front = null;
 let serverUrl = null;
-/** Whether the running server answers the page from the pre-built bundle. */
+/** Whether the page is served from the pre-built bundle. */
 let bundled = false;
+let bundleDir = null;
+let child = null;
+/** Resolves with the app server's port once it listens; replaced on restart. */
+let backendReady = Promise.reject(new Error('not started'));
+backendReady.catch(() => {});
+/** What the page was last told: its compiled-in settings and document headers. */
+let pageConfig = { envScript: '', headers: {} };
+let pageConfigKnown = false;
+/** Resolves when pageConfig is known for this install (cached or reported). */
+let pageConfigReady = null;
+let resolvePageConfig = () => {};
 
-function freePort(preferred) {
-  return new Promise((resolve) => {
+function loadPageConfig() {
+  pageConfigReady = new Promise((resolve) => { resolvePageConfig = resolve; });
+  try {
+    const saved = JSON.parse(fs.readFileSync(PAGE_CONFIG, 'utf8'));
+    // Only trust settings saved by this version and for the keys file as it is now.
+    if (saved.version === app.getVersion() && saved.envMtime === mtime(APP_ENV)
+      && typeof saved.envScript === 'string' && saved.headers && typeof saved.headers === 'object') {
+      pageConfig = { envScript: saved.envScript, headers: saved.headers };
+      pageConfigKnown = true;
+      resolvePageConfig();
+    }
+  } catch { /* first run, or unreadable: wait for the server to report it */ }
+}
+
+function savePageConfig() {
+  try {
+    fs.writeFileSync(PAGE_CONFIG, JSON.stringify({ version: app.getVersion(), envMtime: mtime(APP_ENV), ...pageConfig }));
+  } catch { /* ignore */ }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
     const srv = net.createServer();
-    srv.once('error', () => {
-      const any = net.createServer();
-      any.listen(0, '127.0.0.1', () => {
-        const { port } = any.address();
-        any.close(() => resolve(port));
-      });
-    });
-    srv.listen(preferred, '127.0.0.1', () => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
       const { port } = srv.address();
       srv.close(() => resolve(port));
     });
   });
 }
 
-async function startVite({ useBundle = true } = {}) {
-  // vite-plugin-cesium serves node_modules/cesium relative to the cwd, and the
-  // app's providers keep their caches in <cwd>/.gev-cache.
-  process.chdir(APP_DIR);
-  const port = await freePort(SMOKE_TEST ? 0 : 4173);
-  // Never expose the key-brokering proxies beyond this machine.
-  process.env.HOST = '127.0.0.1';
-  process.env.PORT = String(port);
-  const bundleDir = useBundle && !FORCE_UNBUNDLED ? findBundle(APP_DIR) : null;
-  const vite = await import('vite');
-  mark(`vite ${vite.version} loaded`);
-  const major = Number.parseInt(vite.version, 10) || 0;
-  viteServer = await vite.createServer({
-    root: APP_DIR,
-    configFile: path.join(APP_DIR, 'vite.config.js'),
-    // Load the config without writing a temp file next to it ('native' needs
-    // Vite 7+, 'runner' is the Vite 6 equivalent).
-    configLoader: major >= 7 ? 'native' : 'runner',
-    cacheDir: VITE_CACHE_DIR,
-    clearScreen: false,
-    plugins: bundleDir ? [bundlePlugin({ bundleDir, onRestart: reloadAfterRestart })] : [],
-    server: { host: '127.0.0.1', port, strictPort: true, open: false },
+async function startFront() {
+  if (front) return serverUrl;
+  front = createFrontServer({
+    bundleDir: () => (bundled ? bundleDir : null),
+    headers: () => pageConfig.headers,
+    envScript: () => pageConfig.envScript,
+    backendPort: () => backendReady,
+    log,
   });
-  mark('server created');
-  await viteServer.listen();
+  const port = await front.listen(SMOKE_TEST ? 0 : 4173);
   serverUrl = `http://127.0.0.1:${port}/`;
-  bundled = !!bundleDir;
-  mark(`server listening at ${serverUrl} (${bundled ? 'pre-built bundle' : 'unbundled'})`);
+  mark(`window server listening at ${serverUrl}`);
   return serverUrl;
 }
 
-async function stopVite() {
-  if (!viteServer) return;
-  const s = viteServer;
-  viteServer = null;
-  await s.close().catch(() => {});
+/** The app server reported its config: update what the page is served. */
+function onServerConfig(message) {
+  const next = { envScript: String(message.envScript || ''), headers: message.headers || {} };
+  const changed = next.envScript !== pageConfig.envScript
+    || JSON.stringify(next.headers) !== JSON.stringify(pageConfig.headers);
+  const firstKnown = !pageConfigKnown;
+  pageConfig = next;
+  pageConfigKnown = true;
+  savePageConfig();
+  resolvePageConfig();
+  // A page already loading or shown with other settings (a key was saved, or
+  // the cached settings were stale) is reloaded once the server answers again.
+  // Unbundled, Vite's own client does that.
+  if (bundled && !firstKnown && (changed || message.restart)) {
+    mark(`settings ${changed ? 'changed' : 'reloaded'}: reloading the page`);
+    reloadWhenBackendAnswers();
+  }
 }
 
-/**
- * Saving a key in the app rewrites .env and Vite restarts itself. Unbundled,
- * Vite's client reloads the page; the bundled page has no such client, so
- * reload it here once the restarted server answers.
- */
 let reloadTimer = null;
-function reloadAfterRestart() {
+function reloadWhenBackendAnswers() {
   clearTimeout(reloadTimer);
   const deadline = Date.now() + 30_000;
   const attempt = async () => {
-    if (!mainWindow || mainWindow.isDestroyed() || !serverUrl) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     try {
-      const res = await fetch(new URL(ENV_SCRIPT_PATH, serverUrl), { cache: 'no-store' });
-      if (res.ok) {
-        log('Server restarted: reloading the page');
-        mainWindow.webContents.reload();
-        return;
-      }
+      const port = await backendReady;
+      const res = await fetch(`http://127.0.0.1:${port}/api/setup/status`, { cache: 'no-store' });
+      await res.arrayBuffer();
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      // Still loading for the first time: launchApp reloads it itself.
+      if (launching) { reloadPending = true; return; }
+      mainWindow.webContents.reload();
+      return;
     } catch { /* not up yet */ }
     if (Date.now() < deadline) reloadTimer = setTimeout(attempt, 250);
   };
-  reloadTimer = setTimeout(attempt, 400);
+  reloadTimer = setTimeout(attempt, 300);
+}
+let reloadPending = false;
+
+/** Start the app's Vite server in a child process. */
+function startBackend({ useBundle = true } = {}) {
+  bundleDir = useBundle && !FORCE_UNBUNDLED ? findBundle(APP_DIR) : null;
+  bundled = !!bundleDir;
+  const mine = {};
+  backendReady = (async () => {
+    const port = await freePort();
+    return new Promise((resolve, reject) => {
+      const proc = utilityProcess.fork(path.join(__dirname, 'server-child.mjs'), [], {
+        cwd: APP_DIR,
+        serviceName: "God's Eye View server",
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          // Never expose the key-brokering proxies beyond this machine.
+          HOST: '127.0.0.1',
+          PORT: String(port),
+          GEV_APP_DIR: APP_DIR,
+          GEV_SERVER_PORT: String(port),
+          GEV_VITE_CACHE_DIR: VITE_CACHE_DIR,
+          GEV_BUNDLED: bundled ? '1' : '0',
+        },
+      });
+      mine.proc = proc;
+      child = proc;
+      const relay = (stream) => stream?.on('data', (chunk) => {
+        const text = String(chunk).trimEnd();
+        if (text) console.log(text);
+      });
+      relay(proc.stdout);
+      relay(proc.stderr);
+      proc.on('message', (message) => {
+        if (child !== proc) return;
+        if (message?.type === 'config') onServerConfig(message);
+        else if (message?.type === 'ready') {
+          mark(`app server ready (vite ${message.vite}, took ${(message.ms / 1000).toFixed(2)}s, ${bundled ? 'pre-built bundle' : 'unbundled'})`);
+          resolve(message.port);
+        } else if (message?.type === 'error') {
+          log(`App server error: ${message.message}`);
+          reject(new Error(message.message));
+        }
+      });
+      proc.on('exit', (code) => {
+        if (child === proc) child = null;
+        mark(`app server exited (code ${code})`);
+        reject(new Error(`the app server stopped (code ${code})`));
+        if (child === null && !quitting && mine.proc === proc && !stoppingBackend) onBackendLost(code);
+      });
+    });
+  })();
+  backendReady.catch(() => {});
+  return backendReady;
+}
+
+let stoppingBackend = false;
+let quitting = false;
+
+function stopBackend() {
+  const proc = child;
+  child = null;
+  if (!proc) return Promise.resolve();
+  stoppingBackend = true;
+  return new Promise((resolve) => {
+    const done = () => { stoppingBackend = false; resolve(); };
+    const cap = setTimeout(done, 3000);
+    proc.once('exit', () => { clearTimeout(cap); done(); });
+    try { proc.kill(); } catch { clearTimeout(cap); done(); }
+  });
+}
+
+/** The app server died while the app was open: say so and offer a restart. */
+async function onBackendLost(code) {
+  if (SMOKE_TEST || launching) return;
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const options = {
+    type: 'error',
+    buttons: ['Restart', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+    title: "God's Eye View",
+    message: 'The app’s data server stopped.',
+    detail: `Live data needs it (exit code ${code}). Restart it to carry on.`,
+  };
+  const { response } = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+  if (response === 0) launchApp({ useBundle: bundled });
+  else app.quit();
 }
 
 // ------------------------------------------------------------------ splash
@@ -211,7 +325,7 @@ function createSplash() {
     show: false,
     backgroundColor: '#05080c',
     title: "God's Eye View",
-    icon: path.join(APP_DIR, 'desktop-resources', 'icon.png'),
+    icon: path.join(__dirname, 'icon.png'),
     webPreferences: {
       contextIsolation: true,
       sandbox: true,
@@ -298,55 +412,82 @@ async function loadAppPage(win, url) {
   const stats = readStats();
   // How many files the page fetched last time, to scale the bar by.
   const expected = Math.max(10, Number(stats[mode]?.requests) || (bundled ? 40 : 1800));
+  const began = Date.now();
   let requests = 0;
+  let slow = 0;
   let lastSent = 0;
-  const onRequest = () => {
+  const pending = new Map();
+  const ses = win.webContents.session;
+  const filter = { urls: [`${new URL(url).origin}/*`] };
+  ses.webRequest.onSendHeaders(filter, (details) => { pending.set(details.id, Date.now()); });
+  ses.webRequest.onCompleted(filter, (details) => {
     requests += 1;
     const now = Date.now();
+    const took = now - (pending.get(details.id) ?? now);
+    pending.delete(details.id);
+    // Anything slow goes in the startup log, to explain a slow start.
+    if (took >= 1000 && (slow += 1) <= 12) mark(`slow request: ${new URL(details.url).pathname} took ${(took / 1000).toFixed(1)}s`);
     if (now - lastSent < 120) return;
     lastSent = now;
     setSplash({
       percent: 35 + Math.min(1, requests / expected) * 60,
       detail: bundled ? '' : `${requests.toLocaleString('en-US')} of about ${expected.toLocaleString('en-US')} files`,
     });
-  };
-  const ses = win.webContents.session;
-  const filter = { urls: [`${new URL(url).origin}/*`] };
-  ses.webRequest.onCompleted(filter, onRequest);
+  });
+  const onDom = () => mark('page: document parsed');
+  const onPaint = () => mark('page: first paint');
+  win.webContents.once('dom-ready', onDom);
+  win.once('ready-to-show', onPaint);
   try {
     await win.loadURL(url);
   } finally {
+    ses.webRequest.onSendHeaders(null);
     ses.webRequest.onCompleted(null);
+    win.webContents.removeListener('dom-ready', onDom);
+    win.removeListener('ready-to-show', onPaint);
   }
-  mark(`page loaded (${requests} requests, ${mode})`);
-  writeStats({ ...stats, [mode]: { requests, ms: Date.now() - STARTED_AT } });
+  mark(`page loaded in ${((Date.now() - began) / 1000).toFixed(2)}s (${requests} requests, ${mode})`);
+  writeStats({ ...stats, [mode]: { requests } });
   return requests;
 }
 
 let launching = false;
 
 /**
- * Start (or restart) the server and show the app, with the splash on screen
+ * Start (or restart) the servers and show the app, with the splash on screen
  * until the page is ready.
  */
 async function launchApp({ useBundle = true } = {}) {
   if (launching) return;
   launching = true;
+  reloadPending = false;
   createSplash();
   try {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
     await splashShown;
-    setSplash({ status: 'Starting data services…', detail: '', percent: 10 });
-    await stopVite();
-    const url = await startVite({ useBundle });
-    setSplash({
-      status: 'Loading the globe…',
-      percent: 35,
-      detail: bundled ? '' : 'Compatibility mode: this can take a minute.',
-    });
+    setSplash({ status: 'Starting…', detail: '', percent: 10 });
+    await stopBackend();
+    loadPageConfig();
+    const url = await startFront();
+    // Not awaited: bundled, the page loads while the app server starts.
+    const backend = startBackend({ useBundle });
+    if (!bundled) {
+      setSplash({ status: 'Starting data services…', percent: 15, detail: 'Compatibility mode: this can take a minute.' });
+      await backend;
+    } else if (!pageConfigKnown) {
+      // First start of this version: the page's settings come from the app server.
+      setSplash({ status: 'Starting data services…', percent: 15 });
+      await Promise.race([pageConfigReady, backend.then(() => pageConfigReady)]);
+    }
+    setSplash({ status: 'Loading the globe…', percent: 35 });
     const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : createMainWindow();
     try {
       await loadAppPage(win, url);
+      if (reloadPending) {
+        // The saved settings were out of date: load again with the real ones.
+        reloadPending = false;
+        await loadAppPage(win, url);
+      }
     } catch (err) {
       if (!bundled) throw err;
       // The bundle would not load: fall back to the unbundled page.
@@ -358,6 +499,10 @@ async function launchApp({ useBundle = true } = {}) {
     if (!win.isDestroyed()) { win.show(); win.focus(); }
     mark('main window shown');
     closeSplash();
+    backend.then(() => mark('app fully started'), (err) => {
+      if (quitting || stoppingBackend) return;
+      dialog.showErrorBox("God's Eye View: data server did not start", String(err?.message || err));
+    });
   } catch (err) {
     log(err);
     closeSplash();
@@ -446,9 +591,21 @@ async function runSmokeTest() {
       if (/initialization failed/i.test(event.message)) bootError = event.message;
     });
     await splashShown;
-    setSplash({ status: 'Starting data services…', percent: 10 });
-    const url = await startVite();
+    setSplash({ status: 'Starting…', percent: 10 });
+    loadPageConfig();
+    const url = await startFront();
+    const backend = startBackend();
     if (process.argv.includes('--require-bundle') && !bundled) return fail('the package has no pre-built bundle (desktop-bundle/)');
+    // Bundled, a known page config lets the page load before the app server is up.
+    const early = bundled && pageConfigKnown;
+    log(`Page settings ${pageConfigKnown ? 'cached from an earlier start' : 'not cached yet (first start)'}`);
+    let requests;
+    if (early) {
+      setSplash({ status: 'Loading the globe…', percent: 35 });
+      requests = await loadAppPage(win, url);
+    }
+    await backend;
+    await pageConfigReady;
 
     const page = await fetch(url);
     const html = await page.text();
@@ -456,6 +613,7 @@ async function runSmokeTest() {
     log(`GET / -> ${page.status} (${html.length} bytes)`);
     if (bundled) {
       if (!html.includes(ENV_SCRIPT_PATH)) return fail('the bundled page does not load its run-time settings');
+      if (!page.headers.get('content-security-policy')) return fail('the bundled page has no Content-Security-Policy');
       const env = await fetch(new URL(ENV_SCRIPT_PATH, url));
       const body = await env.text();
       log(`GET ${ENV_SCRIPT_PATH} -> ${env.status} (${body.length} bytes)`);
@@ -466,13 +624,19 @@ async function runSmokeTest() {
     log(`GET /api/setup/status -> ${setup.status}`);
     if (setup.status === 404) return fail('dev-server API missing (/api/setup/status is 404)');
 
-    setSplash({ status: 'Loading the globe…', percent: 35 });
-    const requests = await loadAppPage(win, url);
+    if (!early) {
+      setSplash({ status: 'Loading the globe…', percent: 35 });
+      requests = await loadAppPage(win, url);
+    }
     const splashVisible = !!splashWindow && !splashWindow.isDestroyed() && splashWindow.isVisible();
     const splashText = splashWindow && !splashWindow.isDestroyed()
       ? await splashWindow.webContents.executeJavaScript('document.getElementById("status").textContent').catch(() => '')
       : '';
-    log(`Splash: visible=${splashVisible}, status="${splashText}"`);
+    const splashIcon = splashWindow && !splashWindow.isDestroyed()
+      ? await splashWindow.webContents.executeJavaScript('document.querySelector(".logo img").naturalWidth').catch(() => 0)
+      : 0;
+    log(`Splash: visible=${splashVisible}, status="${splashText}", icon ${splashIcon}px`);
+    if (!splashIcon) return fail('the splash icon did not load');
     if (!splashVisible) return fail('the splash window was not on screen while the page loaded');
     if (bundled && requests > 400) return fail(`the bundled page made ${requests} requests: it is not being served from the bundle`);
     closeSplash();
@@ -490,7 +654,7 @@ async function runSmokeTest() {
 
     clearTimeout(timer);
     log('SMOKE TEST PASSED');
-    await stopVite();
+    await stopBackend();
     app.exit(0);
   } catch (err) {
     clearTimeout(timer);
@@ -527,5 +691,5 @@ if (SMOKE_TEST) {
   });
 
   app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', () => { handedOff = true; backupEnv(); stopVite(); });
+  app.on('before-quit', () => { quitting = true; handedOff = true; backupEnv(); stopBackend(); });
 }

@@ -177,14 +177,17 @@ jobs:
             Write-Host "----- $name start -----"
             if (Test-Path $log) { Get-Content $log }
             if ($p.ExitCode -ne 0) { throw "Smoke test ($name) failed with exit code $($p.ExitCode)" }
-            $loaded = Select-String -Path $log -Pattern '^\[\+([0-9.]+)s\] page loaded \((\d+) requests' | Select-Object -First 1
+            $loaded = Select-String -Path $log -Pattern '^\[\+([0-9.]+)s\] page loaded in [0-9.]+s \((\d+) requests' | Select-Object -First 1
             if ($loaded) {
               "- $name start: page loaded after $($loaded.Matches[0].Groups[1].Value) s ($($loaded.Matches[0].Groups[2].Value) requests)" >> $env:GITHUB_STEP_SUMMARY
             }
           }
           "### Startup time on this Windows runner" >> $env:GITHUB_STEP_SUMMARY
-          # What users get: the page comes from the pre-built bundle.
-          Invoke-Smoke 'fast' @('--smoke-test', '--require-bundle')
+          # What users get: the page comes from the pre-built bundle. The
+          # second run has the page settings cached, as every start after the
+          # first does, so the page loads before the app's server is up.
+          Invoke-Smoke 'first' @('--smoke-test', '--require-bundle')
+          Invoke-Smoke 'later' @('--smoke-test', '--require-bundle')
           # The fallback (View > Restart in compatibility mode) must keep working.
           Invoke-Smoke 'compatibility' @('--smoke-test', '--unbundled')
 
