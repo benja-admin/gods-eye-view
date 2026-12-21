@@ -7,12 +7,24 @@ into a Windows app that keeps itself up to date.
 ## Install
 
 Download `GodsEyeView-Setup-<version>.exe` from this repo's
-[Releases](../../releases/latest) and run it. It installs for your user only
-(no admin prompt) and adds Start menu and desktop shortcuts. Windows SmartScreen
-may warn because the installer is not code-signed: choose **More info › Run anyway**.
+[Releases](../../releases/latest) and run it. Windows SmartScreen may warn
+because the installer is not code-signed: choose **More info › Run anyway**.
 
-On first launch, add your keys in the app's own key panel. Only the Google Maps
-key is required.
+Setup is a normal wizard that says what it is doing:
+
+1. **Welcome**: what the app is and what Setup will do.
+2. **License**: the project's MIT license.
+3. **Before you install**: the install folder, the disk space needed, what else
+   is added (shortcuts, uninstall entry), and what to expect about internet
+   access, keys, updates and how long it takes.
+4. **Installing**: a progress bar with a visible log of each step.
+5. **Finish**: where to find the app, how to add keys, and a box to start it.
+
+It installs for your user only (no admin prompt) and adds Start menu and desktop
+shortcuts. Updates the app installs by itself are silent and show no wizard.
+
+No keys are needed to start. Add optional ones (for example a Google Maps key
+for photorealistic 3D) from **POWER UP** in the bottom-right corner of the app.
 
 ## How it stays up to date
 
@@ -66,6 +78,12 @@ never conflict with it:
   version when it is newer than the last release, otherwise the last release
   with the patch number bumped.
 - `package.json` here pins Electron, electron-builder and electron-updater.
+- **Setup wizard.** `resources/installer.nsh` holds the wizard's pages and all
+  of their wording; `installerSidebar.bmp` (164 x 314) and `installerHeader.bmp`
+  (150 x 57) are its pictures. `ci/installer-walkthrough.ps1` clicks through
+  the real installer in CI, fails if a page or a line of information is missing,
+  then runs a silent update over the fresh install. Its screenshots are in the
+  run's `installer-screenshots` artifact.
 - `main.mjs --smoke-test` starts the server, loads the page with software
   WebGL, fails if the app reports a startup error, and exits. CI runs it on the
   packaged app before every release, twice from the bundle (`--require-bundle`: a first start and a later one)

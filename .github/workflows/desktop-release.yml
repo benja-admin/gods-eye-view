@@ -6,7 +6,7 @@ name: Desktop release
 # commits. If upstream or this repo's desktop/ folder changed since the last
 # release, it checks out the latest upstream code, adds the desktop shell from
 # desktop/, builds the NSIS installer on Windows, smoke-tests the packaged app,
-# and publishes a GitHub Release. Installed apps find that release through
+# clicks through the setup wizard, and publishes a GitHub Release. Installed apps find that release through
 # electron-updater and update themselves.
 #
 #  - Run manually (Actions > Desktop release > Run workflow) to release now;
@@ -190,6 +190,26 @@ jobs:
           Invoke-Smoke 'later' @('--smoke-test', '--require-bundle')
           # The fallback (View > Restart in compatibility mode) must keep working.
           Invoke-Smoke 'compatibility' @('--smoke-test', '--unbundled')
+
+      # Clicks through the setup wizard like a person would: every page must
+      # show its information, the install must succeed, and a silent update
+      # over it (what the app's updater runs) must still work.
+      - name: Walk through the installer
+        shell: powershell
+        run: |
+          $installer = Get-ChildItem app/release -Filter 'GodsEyeView-Setup-*.exe' | Select-Object -First 1
+          $opts = @{}
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $opts.EchoImages = $true }
+          & fork/desktop/ci/installer-walkthrough.ps1 -Installer $installer.FullName -OutDir installer-walkthrough @opts
+
+      - name: Upload installer screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-screenshots
+          path: installer-walkthrough/*.png
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: List build output
         shell: bash
