@@ -143,7 +143,11 @@ function Wait-Page($hwnd, $marker, $timeoutSec = 60) {
   $deadline = (Get-Date).AddSeconds($timeoutSec)
   while ((Get-Date) -lt $deadline) {
     $texts = Get-Texts $hwnd
-    if (($texts -join "`n") -match [regex]::Escape($marker)) { return $texts }
+    if (($texts -join "`n") -match [regex]::Escape($marker)) {
+      # The heading appears a moment before the rest of the page is filled in.
+      Start-Sleep -Milliseconds 700
+      return (Get-Texts $hwnd)
+    }
     Start-Sleep -Milliseconds 300
   }
   throw "Expected a page containing '$marker' within $timeoutSec s. The window shows:`n$((Get-Texts $hwnd) -join "`n")"
