@@ -18,17 +18,93 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
+# Plain window messages, not UI Automation: on a CI runner UI Automation sees
+# every control as an anonymous pane that cannot be clicked.
 Add-Type @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+public class GevControl { public IntPtr Handle; public string Class; public string Text; public bool Visible; public bool Enabled; public int Id; }
 public static class GevWin {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] static extern IntPtr SendMessageText(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr addr, UIntPtr size, uint type, uint protect);
+  [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr p, IntPtr addr, UIntPtr size, uint type);
+  [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr addr, byte[] buf, int size, out IntPtr written);
+  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr addr, byte[] buf, int size, out IntPtr read);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+  public static string TextOf(IntPtr h) {
+    int len = (int)SendMessage(h, 0x000E /* WM_GETTEXTLENGTH */, IntPtr.Zero, IntPtr.Zero);
+    if (len <= 0) return "";
+    var sb = new StringBuilder(len + 2);
+    SendMessageText(h, 0x000D /* WM_GETTEXT */, (IntPtr)(len + 1), sb);
+    return sb.ToString();
+  }
+
+  public static List<GevControl> Controls(IntPtr window) {
+    var list = new List<GevControl>();
+    EnumChildWindows(window, (h, l) => {
+      var cls = new StringBuilder(256);
+      GetClassName(h, cls, 256);
+      list.Add(new GevControl { Handle = h, Class = cls.ToString(), Text = TextOf(h), Visible = IsWindowVisible(h), Enabled = IsWindowEnabled(h), Id = GetDlgCtrlID(h) });
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+
+  // Presses a dialog button the way the dialog itself reports a click.
+  public static void Press(IntPtr window, GevControl button) {
+    PostMessage(window, 0x0111 /* WM_COMMAND */, (IntPtr)button.Id, button.Handle);
+  }
+
+  // Rows of a list view in another (32-bit, as every NSIS installer is) process.
+  public static string[] ListRows(IntPtr list) {
+    int count = (int)SendMessage(list, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
+    var rows = new List<string>();
+    if (count <= 0) return rows.ToArray();
+    uint pid; GetWindowThreadProcessId(list, out pid);
+    IntPtr proc = OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+    if (proc == IntPtr.Zero) return rows.ToArray();
+    const int itemSize = 60, textBytes = 2048;
+    IntPtr mem = VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)(itemSize + textBytes), 0x3000, 0x04);
+    try {
+      for (int i = 0; i < count; i++) {
+        var item = new byte[itemSize];
+        BitConverter.GetBytes(1 /* LVIF_TEXT */).CopyTo(item, 0);
+        BitConverter.GetBytes(i).CopyTo(item, 4);
+        BitConverter.GetBytes((uint)(mem.ToInt64() + itemSize)).CopyTo(item, 20);
+        BitConverter.GetBytes(textBytes / 2).CopyTo(item, 24);
+        IntPtr n;
+        WriteProcessMemory(proc, mem, item, itemSize, out n);
+        SendMessage(list, 0x1073 /* LVM_GETITEMTEXTW */, (IntPtr)i, mem);
+        var buf = new byte[textBytes];
+        ReadProcessMemory(proc, (IntPtr)(mem.ToInt64() + itemSize), buf, textBytes, out n);
+        string text = Encoding.Unicode.GetString(buf);
+        int end = text.IndexOf('\0');
+        rows.Add(end >= 0 ? text.Substring(0, end) : text);
+      }
+    } finally {
+      VirtualFreeEx(proc, mem, UIntPtr.Zero, 0x8000);
+      CloseHandle(proc);
+    }
+    return rows.ToArray();
+  }
 }
 '@
 
@@ -48,40 +124,19 @@ function Get-Window($process, $timeoutSec = 60) {
   throw "The installer showed no window within $timeoutSec s."
 }
 
-function Get-Elements($hwnd) {
-  $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-  $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-}
-
 # Everything a person can read in the window right now, one string per control.
 function Get-Texts($hwnd) {
   $out = @()
-  foreach ($e in (Get-Elements $hwnd)) {
-    try {
-      $name = $e.Current.Name
-      if ($name) { $out += $name }
-      $p = $null
-      if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {
-        if ($p.Current.Value) { $out += $p.Current.Value }
-      } elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$p)) {
-        $t = $p.DocumentRange.GetText(4000)
-        if ($t) { $out += $t }
-      }
-    } catch { }
+  foreach ($c in [GevWin]::Controls($hwnd)) {
+    if (-not $c.Visible) { continue }
+    if ($c.Class -eq 'SysListView32') { $out += [GevWin]::ListRows($c.Handle) }
+    elseif ($c.Text) { $out += ($c.Text -replace '&', '') }
   }
   $out
 }
 
 function Find-Button($hwnd, $pattern) {
-  foreach ($e in (Get-Elements $hwnd)) {
-    try {
-      # Not filtered on IsOffscreen: on a CI runner every control reports it.
-      $type = $e.Current.ControlType.ProgrammaticName
-      if ($type -ne 'ControlType.Button' -and $type -ne 'ControlType.CheckBox') { continue }
-      if (($e.Current.Name -replace '&', '') -match $pattern) { return $e }
-    } catch { }
-  }
-  $null
+  [GevWin]::Controls($hwnd) | Where-Object { $_.Visible -and $_.Class -eq 'Button' -and ($_.Text -replace '&', '') -match $pattern } | Select-Object -First 1
 }
 
 function Wait-Page($hwnd, $marker, $timeoutSec = 60) {
@@ -144,11 +199,9 @@ function Show-Page($title, $texts) {
 
 function Click($hwnd, $pattern) {
   $b = Find-Button $hwnd $pattern
-  if (-not $b) {
-    $seen = (Get-Elements $hwnd | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)'" }) -join "`n"
-    throw "No button matching '$pattern'. The window has:`n$seen"
-  }
-  $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+  if (-not $b) { throw "No button matching '$pattern'. The window shows:`n$((Get-Texts $hwnd) -join "`n")" }
+  if (-not $b.Enabled) { throw "The '$($b.Text)' button is disabled." }
+  [GevWin]::Press($hwnd, $b)
 }
 
 function Assert-Installed($when) {
@@ -194,7 +247,7 @@ $deadline = (Get-Date).AddMinutes(20)
 while ($true) {
   if ($proc.HasExited) { throw "The installer exited (code $($proc.ExitCode)) while installing." }
   $next = Find-Button $hwnd '^Next'
-  if ($next -and $next.Current.IsEnabled) { break }
+  if ($next -and $next.Enabled) { break }
   if ((Get-Date) -gt $deadline) { throw "Installing did not finish within 20 minutes. The window shows:`n$((Get-Texts $hwnd) -join "`n")" }
   Start-Sleep -Seconds 2
 }
@@ -211,10 +264,7 @@ Assert-Shows 'Finish' $t @('Start menu', 'POWER UP', 'keeps itself up to date', 
 Save-Shot $hwnd 'finish'
 # Leave the app closed: the smoke tests start it separately.
 $run = Find-Button $hwnd "^Start $([regex]::Escape($ProductName)) now"
-if ($run) {
-  $toggle = $run.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-  if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
-}
+if ($run) { [void][GevWin]::SendMessage($run.Handle, 0x00F1, [IntPtr]::Zero, [IntPtr]::Zero) }  # BM_SETCHECK, unchecked
 Click $hwnd '^Finish'
 if (-not $proc.WaitForExit(60000)) { throw 'The installer did not close after Finish.' }
 if ($proc.ExitCode -ne 0) { $script:problems += "The wizard exited with code $($proc.ExitCode)" }
