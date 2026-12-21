@@ -141,6 +141,9 @@ function main() {
 
   fs.cpSync(path.join(HERE, 'shell'), path.join(appDir, 'desktop-shell'), { recursive: true });
   fs.cpSync(path.join(HERE, 'resources'), path.join(appDir, 'desktop-resources'), { recursive: true });
+  // electron-builder keeps its buildResources folder out of the packaged app,
+  // so the splash screen's copy of the icon lives with the shell.
+  fs.copyFileSync(path.join(HERE, 'resources', 'icon.png'), path.join(appDir, 'desktop-shell', 'icon.png'));
 
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));

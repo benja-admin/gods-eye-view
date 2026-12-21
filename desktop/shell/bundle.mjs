@@ -1,16 +1,17 @@
-// Fast start: serve the app's pre-built browser bundle from the dev server.
+// Fast start: the page comes from the app's pre-built browser bundle.
 //
 // The app normally runs unbundled: the page asks the Vite dev server for about
 // 1,800 source modules one by one and each is transformed on request. That is
 // what made the window take a minute to appear. build-bundle.mjs builds the
-// browser side once, when the installer is made; this plugin answers page and
-// asset requests from that folder. Everything else (the /api routes, the key
-// panel, the live-data proxies) still comes from the dev server.
+// browser side once, when the installer is made; the handler here answers page
+// and asset requests from that folder (front.mjs runs it in the main process).
+// Everything else (the /api routes, the key panel, the live-data proxies)
+// still comes from the app's dev server (server-child.mjs).
 //
 // The app compiles a few settings from .env into the page (the Google Maps
 // key, the Cesium token, ...). The bundle reads them at run time instead, from
-// /__gev_env.js, which this plugin fills from the dev server's own resolved
-// config. A key saved in the app therefore takes effect without a rebuild.
+// /__gev_env.js, which is filled from the dev server's own resolved config. A
+// key saved in the app therefore takes effect without a rebuild.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -129,39 +130,36 @@ function isDocumentRequest(url) {
 }
 
 /**
- * Vite plugin (dev server only) that serves the pre-built bundle.
+ * Request handler that answers the page and its assets from the pre-built
+ * bundle. Calls `next()` for anything the bundle does not hold.
  * @param {object} options
  * @param {string} options.bundleDir folder made by build-bundle.mjs
- * @param {() => void} [options.onRestart] called when Vite restarts itself
- *   (the app does that after a key is saved); the bundled page has no Vite
- *   client to reload it, so the shell does.
+ * @param {() => Record<string,string>} options.headers response headers the
+ *   app's server sets on its documents (its Content-Security-Policy)
+ * @param {() => string} options.envScript the current /__gev_env.js body
  */
-export function bundlePlugin({ bundleDir, onRestart }) {
-  let resolved = null;
-  let starts = 0;
+export function createBundleHandler({ bundleDir, headers, envScript: currentEnvScript }) {
   let indexHtml = null;
 
-  const documentHeaders = () => ({ ...(resolved?.server?.headers || {}) });
-
-  const send = (req, res, status, headers, body) => {
+  const send = (req, res, status, head, body) => {
     res.statusCode = status;
-    for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+    for (const [name, value] of Object.entries(head)) res.setHeader(name, value);
     if (req.method === 'HEAD' || body === undefined) return res.end();
     res.end(body);
   };
 
-  const handle = (req, res, next) => {
+  return (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     let url;
     try { url = new URL(req.url || '/', 'http://localhost'); } catch { return next(); }
-    if (url.pathname.startsWith('/api')) return next();
+    if (/^\/api(?:$|[/.])/i.test(url.pathname)) return next();
 
     if (url.pathname === ENV_SCRIPT_PATH) {
       return send(req, res, 200, {
-        ...documentHeaders(),
+        ...headers(),
         'Content-Type': MIME['.js'],
         'Cache-Control': 'no-store',
-      }, envScript(resolved?.define, resolved?.env));
+      }, currentEnvScript());
     }
 
     if (isDocumentRequest(url)) {
@@ -173,7 +171,7 @@ export function bundlePlugin({ bundleDir, onRestart }) {
         return next();
       }
       return send(req, res, 200, {
-        ...documentHeaders(),
+        ...headers(),
         'Content-Type': MIME['.html'],
         'Cache-Control': 'no-cache',
       }, indexHtml);
@@ -184,8 +182,8 @@ export function bundlePlugin({ bundleDir, onRestart }) {
     fs.stat(file, (err, stat) => {
       if (err || !stat.isFile()) return next();
       const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
-      const headers = {
-        ...documentHeaders(),
+      const head = {
+        ...headers(),
         'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
         ETag: etag,
         // Files under /assets carry a content hash in their name.
@@ -193,31 +191,14 @@ export function bundlePlugin({ bundleDir, onRestart }) {
           ? 'public, max-age=31536000, immutable'
           : 'no-cache',
       };
-      if (req.headers['if-none-match'] === etag) return send(req, res, 304, headers);
-      headers['Content-Length'] = String(stat.size);
-      if (req.method === 'HEAD') return send(req, res, 200, headers);
+      if (req.headers['if-none-match'] === etag) return send(req, res, 304, head);
+      head['Content-Length'] = String(stat.size);
+      if (req.method === 'HEAD') return send(req, res, 200, head);
       res.statusCode = 200;
-      for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+      for (const [name, value] of Object.entries(head)) res.setHeader(name, value);
       const stream = fs.createReadStream(file);
       stream.on('error', () => { if (!res.headersSent) next(); else res.destroy(); });
       stream.pipe(res);
     });
-  };
-
-  return {
-    name: 'gev-desktop-bundle',
-    apply: 'serve',
-    config(config) {
-      // Nothing is served unbundled, so there are no dependencies to pre-bundle.
-      config.optimizeDeps = { ...(config.optimizeDeps || {}), noDiscovery: true, include: [] };
-    },
-    configResolved(config) {
-      resolved = config;
-    },
-    configureServer(server) {
-      starts += 1;
-      server.middlewares.use(handle);
-      if (starts > 1) onRestart?.();
-    },
   };
 }

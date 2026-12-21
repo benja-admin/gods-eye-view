@@ -38,19 +38,22 @@ never conflict with it:
   `shell/` and `resources/` into the checkout and patches its `package.json`
   (version, Electron entry point, electron-builder config, update feed, and
   moves the dev-server packages into `dependencies` so they ship).
-- `shell/main.mjs` runs the app's own Vite dev server in-process on
-  `127.0.0.1` (port 4173, or a free one) and shows it in a window. The dev
-  server is used on purpose: the live-data proxies and the key panel only
-  exist there.
+- `shell/main.mjs` runs the app's own Vite dev server on `127.0.0.1` and shows
+  the app in a window. The dev server is used on purpose: the live-data proxies
+  and the key panel only exist there.
 - **Fast start.** Unbundled, the page asks the dev server for about 1,800
   source files on every launch, which took a minute or more on Windows. So
   `shell/build-bundle.mjs` runs the app's own production build once, when the
-  installer is made, into `desktop-bundle/`, and `shell/bundle.mjs` makes the
-  dev server answer the page from that folder (about a dozen requests). The
-  `/api` routes and the key panel still come from the dev server. The few
-  settings the app compiles in from `.env` (Google Maps key, Cesium token, …)
-  are read at run time from `/__gev_env.js`, so a key saved in the app works
-  without a rebuild; the shell reloads the page after the save.
+  installer is made, into `desktop-bundle/`. A small server in the main process
+  (`shell/front.mjs`, on `127.0.0.1:4173`) answers the page from that folder
+  (about a dozen requests) and passes everything else (`/api`, websockets) to
+  the app's dev server, which runs in a child process
+  (`shell/server-child.mjs`). The page therefore loads without waiting for the
+  dev server to start, and that server's work never holds up the window.
+  The few settings the app compiles in from `.env` (Google Maps key, Cesium
+  token, …) are read at run time from `/__gev_env.js`. The dev server reports
+  them; the shell caches them in `%APPDATA%\God's Eye View\page-config.json`
+  for the next start and reloads the page when they change (a key was saved).
   **View › Restart in compatibility mode** serves the page unbundled instead.
 - **Splash.** `shell/splash.html` appears first and shows what the start is
   doing; the main window replaces it when the page has loaded. Each launch
@@ -65,7 +68,7 @@ never conflict with it:
 - `package.json` here pins Electron, electron-builder and electron-updater.
 - `main.mjs --smoke-test` starts the server, loads the page with software
   WebGL, fails if the app reports a startup error, and exits. CI runs it on the
-  packaged app before every release, once from the bundle (`--require-bundle`)
+  packaged app before every release, twice from the bundle (`--require-bundle`: a first start and a later one)
   and once in compatibility mode (`--unbundled`), and reports both load times
   in the run summary.
 
