@@ -129,8 +129,8 @@
     # Stay on the log when the install is done, so it can be read; Next goes on.
     !define MUI_FINISHPAGE_NOAUTOCLOSE
     !define MUI_FINISHPAGE_TITLE "${PRODUCT_NAME} is installed"
-    !define MUI_FINISHPAGE_TEXT_LARGE
-    !define MUI_FINISHPAGE_TEXT "Version ${VERSION} is ready. Start it any time from the Start menu or the desktop shortcut.$\r$\n$\r$\nThe first start shows a loading screen while the globe is prepared. No keys are needed to begin; to add optional ones, click POWER UP in the bottom-right corner of the app.$\r$\n$\r$\nThe app keeps itself up to date. To remove it, use Settings > Apps."
+    # Keep this to about six lines: with the "Start now" box the page has no room for more.
+    !define MUI_FINISHPAGE_TEXT "Version ${VERSION} is ready. Start it any time from the Start menu or the desktop shortcut.$\r$\n$\r$\nNo keys are needed to begin. To add optional ones, click POWER UP in the bottom-right corner of the app."
     !define MUI_FINISHPAGE_RUN
     !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
     !define MUI_FINISHPAGE_RUN_TEXT "Start ${PRODUCT_NAME} now"

@@ -264,7 +264,7 @@ Click $hwnd '^Next'
 
 $t = Wait-Page $hwnd "$ProductName is installed"
 Show-Page 'Finish' $t
-Assert-Shows 'Finish' $t @('Start menu', 'POWER UP', 'keeps itself up to date', "Start $ProductName now", 'guide')
+Assert-Shows 'Finish' $t @('Start menu', 'No keys are needed to begin', 'POWER UP', "Start $ProductName now", 'guide')
 Save-Shot $hwnd 'finish'
 # Leave the app closed: the smoke tests start it separately.
 $run = Find-Button $hwnd "^Start $([regex]::Escape($ProductName)) now"
