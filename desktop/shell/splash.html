@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src file:">
+<title>God's Eye View</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#05080c;color:#d7ecf7;font:13px/1.4 "Segoe UI",system-ui,sans-serif;user-select:none;-webkit-app-region:drag}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;border:1px solid #12313f;box-sizing:border-box}
+  .logo{width:84px;height:84px;position:relative}
+  .logo img{width:64px;height:64px;position:absolute;left:10px;top:10px;border-radius:14px}
+  .logo::before{content:"";position:absolute;inset:0;border:2px solid #12313f;border-top-color:#7fd3ff;border-radius:50%;animation:spin 1.1s linear infinite}
+  h1{margin:4px 0 0;font-size:19px;font-weight:600;letter-spacing:.28em;text-transform:uppercase}
+  h1 span{color:#7fd3ff}
+  #status{color:#8fb7c9;min-height:18px;letter-spacing:.04em}
+  .bar{width:300px;height:4px;background:#0f2430;border-radius:2px;overflow:hidden;position:relative}
+  #fill{height:100%;width:4%;background:linear-gradient(90deg,#3aa6d8,#7fd3ff);border-radius:2px;transition:width .35s ease-out}
+  .bar::after{content:"";position:absolute;top:0;bottom:0;width:70px;left:-70px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);animation:sweep 1.4s linear infinite}
+  #detail{color:#4b7a91;font-size:11px;min-height:16px}
+  #version{position:absolute;right:12px;bottom:8px;color:#2f5568;font-size:10px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes sweep{to{left:300px}}
+</style>
+</head>
+<body>
+  <div class="logo"><img src="../desktop-resources/icon.png" alt=""></div>
+  <h1>God's Eye <span>View</span></h1>
+  <div id="status">Starting…</div>
+  <div class="bar"><div id="fill"></div></div>
+  <div id="detail"></div>
+  <div id="version"></div>
+</body>
+</html>

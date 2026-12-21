@@ -155,6 +155,12 @@ jobs:
         working-directory: app
         run: npm install --no-audit --no-fund
 
+      # Pre-builds the page so the app opens in seconds instead of loading
+      # ~1,800 source files through the dev server on every start.
+      - name: Build the fast-start bundle
+        working-directory: app
+        run: node desktop-shell/build-bundle.mjs
+
       - name: Build installer
         working-directory: app
         run: npx electron-builder --win nsis --publish never
@@ -164,11 +170,23 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-ChildItem release/win-unpacked -Filter *.exe | Where-Object { $_.Name -notlike 'Uninstall*' } | Select-Object -First 1
-          $log = Join-Path $env:RUNNER_TEMP 'smoke.log'
-          $env:GEV_SMOKE_LOG = $log
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-test' -PassThru -Wait
-          if (Test-Path $log) { Get-Content $log }
-          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+          function Invoke-Smoke($name, $smokeArgs) {
+            $log = Join-Path $env:RUNNER_TEMP "smoke-$name.log"
+            $env:GEV_SMOKE_LOG = $log
+            $p = Start-Process -FilePath $exe.FullName -ArgumentList $smokeArgs -PassThru -Wait
+            Write-Host "----- $name start -----"
+            if (Test-Path $log) { Get-Content $log }
+            if ($p.ExitCode -ne 0) { throw "Smoke test ($name) failed with exit code $($p.ExitCode)" }
+            $loaded = Select-String -Path $log -Pattern '^\[\+([0-9.]+)s\] page loaded \((\d+) requests' | Select-Object -First 1
+            if ($loaded) {
+              "- $name start: page loaded after $($loaded.Matches[0].Groups[1].Value) s ($($loaded.Matches[0].Groups[2].Value) requests)" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          "### Startup time on this Windows runner" >> $env:GITHUB_STEP_SUMMARY
+          # What users get: the page comes from the pre-built bundle.
+          Invoke-Smoke 'fast' @('--smoke-test', '--require-bundle')
+          # The fallback (View > Restart in compatibility mode) must keep working.
+          Invoke-Smoke 'compatibility' @('--smoke-test', '--unbundled')
 
       - name: List build output
         shell: bash

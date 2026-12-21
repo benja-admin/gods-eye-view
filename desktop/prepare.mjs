@@ -6,7 +6,8 @@
 //
 // It never edits upstream source files except package.json, so it keeps
 // working as the upstream project changes:
-//   - copies desktop/shell     -> <app>/desktop-shell     (Electron main process)
+//   - copies desktop/shell     -> <app>/desktop-shell     (Electron main process,
+//     and build-bundle.mjs, which pre-builds the page for a fast start)
 //   - copies desktop/resources -> <app>/desktop-resources (icon)
 //   - patches <app>/package.json: version, main entry, electron-builder config,
 //     the auto-update feed (GitHub Releases of --repo), and dependencies.
@@ -71,6 +72,8 @@ export function preparePackageJson(pkg, { version, owner, repo, desktopPkg }) {
     files: [
       '**/*',
       '!release/**',
+      // The app's own build output; the desktop bundle is desktop-bundle/.
+      '!dist/**',
       '!.git/**',
       '!.github/**',
       '!.agents/**',

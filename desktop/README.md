@@ -42,6 +42,20 @@ never conflict with it:
   `127.0.0.1` (port 4173, or a free one) and shows it in a window. The dev
   server is used on purpose: the live-data proxies and the key panel only
   exist there.
+- **Fast start.** Unbundled, the page asks the dev server for about 1,800
+  source files on every launch, which took a minute or more on Windows. So
+  `shell/build-bundle.mjs` runs the app's own production build once, when the
+  installer is made, into `desktop-bundle/`, and `shell/bundle.mjs` makes the
+  dev server answer the page from that folder (about a dozen requests). The
+  `/api` routes and the key panel still come from the dev server. The few
+  settings the app compiles in from `.env` (Google Maps key, Cesium token, …)
+  are read at run time from `/__gev_env.js`, so a key saved in the app works
+  without a rebuild; the shell reloads the page after the save.
+  **View › Restart in compatibility mode** serves the page unbundled instead.
+- **Splash.** `shell/splash.html` appears first and shows what the start is
+  doing; the main window replaces it when the page has loaded. Each launch
+  writes its timeline to `%APPDATA%\God's Eye View\startup.log`
+  (**Help › Open startup log**).
 - Keys are saved by the app in `<install folder>\.env`. An update replaces the
   install folder, so the shell mirrors that file to
   `%APPDATA%\God's Eye View\.env` and restores it on launch.
@@ -51,7 +65,9 @@ never conflict with it:
 - `package.json` here pins Electron, electron-builder and electron-updater.
 - `main.mjs --smoke-test` starts the server, loads the page with software
   WebGL, fails if the app reports a startup error, and exits. CI runs it on the
-  packaged app before every release.
+  packaged app before every release, once from the bundle (`--require-bundle`)
+  and once in compatibility mode (`--unbundled`), and reports both load times
+  in the run summary.
 
 ## Build locally (Windows, Node 24)
 
@@ -60,6 +76,7 @@ git clone https://github.com/bilawalsidhu/gods-eye-view app
 node desktop/prepare.mjs app --version 0.0.1 --repo benja-admin/gods-eye-view
 cd app
 npm install
+node desktop-shell/build-bundle.mjs
 npx electron-builder --win nsis --publish never
 ```
 
